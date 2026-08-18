@@ -16,6 +16,17 @@ const MicStoryMode = () => {
     const micActive = useRef<boolean>(false);
     const skipMicProcess = useRef<boolean>(false)
 
+    const resetAudioStates = () => {
+        micActive.current = false;
+        setActive((prev: boolean[]) => {
+            const c = [...prev];
+            c[2] = false;
+            return c;
+        });
+        window.dispatchEvent(new Event("tadabbur-mic-stop"));
+        window.dispatchEvent(new Event("tadabbur-transcription-end"));
+    };
+
     const startRecording = useCallback(async () => {
         try {
             console.log("🎤 Mic Request (Batch Mode)...");
@@ -24,6 +35,10 @@ const MicStoryMode = () => {
             window.dispatchEvent(new Event("tadabbur-mic-start"));
 
             audioChunksRef.current = [];
+            // Clear the skip flag for this recording. Without this reset, a single
+            // unmount (or a StrictMode double-mount) latches it on permanently and
+            // every later recording is silently discarded.
+            skipMicProcess.current = false;
 
             const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
             const mediaRecorder = new MediaRecorder(stream);
@@ -40,9 +55,14 @@ const MicStoryMode = () => {
                 stream.getTracks().forEach((track) => track.stop());
                 // Skip upload if we're unmounting
                 if (!skipMicProcess.current && audioChunksRef.current.length > 0) {
-                    const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+                    // Use the recorder's real mime type — not every browser records webm
+                    // (Safari produces mp4), and mislabelling it breaks the decoder upstream.
+                    const mimeType = mediaRecorder.mimeType || 'audio/webm';
+                    const audioBlob = new Blob(audioChunksRef.current, { type: mimeType });
                     if (audioBlob.size > 0) {
                         await uploadAudioForTranscription(audioBlob);
+                    } else {
+                        resetAudioStates();
                     }
                 }
             };
@@ -52,11 +72,7 @@ const MicStoryMode = () => {
 
         } catch (micErr) {
             console.error("❌ Mic denied:", micErr);
-            setActive((prev: boolean[]) => {
-                const c = [...prev];
-                c[2] = false;
-                return c;
-            });
+            resetAudioStates();
         }
     }, [setActive]);
 
@@ -74,10 +90,16 @@ const MicStoryMode = () => {
 
     const uploadAudioForTranscription = async (audioBlob: Blob) => {
         const formData = new FormData();
-        formData.append("file", audioBlob, "voice_note.webm");
+        // Match the extension to the actual container so the server/provider can decode it.
+        const ext = audioBlob.type.includes("mp4") || audioBlob.type.includes("mpeg")
+            ? "mp4"
+            : audioBlob.type.includes("ogg")
+                ? "ogg"
+                : "webm";
+        formData.append("file", audioBlob, `voice_note.${ext}`);
 
         try {
-            console.log("📤 Uploading audio for transcription...");
+            console.log(`📤 Uploading audio for transcription (${audioBlob.type}, ${audioBlob.size} bytes)...`);
 
             // 1. Dispatch event to tell ChatPage to show loading state
             window.dispatchEvent(new Event("tadabbur-transcription-start"));
@@ -87,24 +109,32 @@ const MicStoryMode = () => {
                     body: formData,
                 });
 
-                if (!response.ok) throw new Error("Transcription failed");
+                if (!response.ok) {
+                    // Surface the server's reason instead of a bare status code.
+                    const detail = await response.text().catch(() => "");
+                    throw new Error(`Transcription failed (${response.status}): ${detail}`);
+                }
 
                 return await response.json();
-            }, 8, 1000)
+            }, 3, 800)
 
-            const text = data.text;
+            const text = data.text?.trim();
 
             if (text) {
                 console.log("✅ Transcription Received:", text);
                 const event = new CustomEvent("tadabbur-stt-result", { detail: text });
                 window.dispatchEvent(event);
                 // Note: ChatPage will turn off loading when it receives "tadabbur-stt-result"
+            } else {
+                // No speech detected — clear the loading state instead of spinning forever.
+                console.warn("Transcription returned no text.");
+                resetAudioStates();
             }
 
         } catch (error) {
             console.error("Transcription Error:", error);
-            // 2. Dispatch error event so ChatPage stops loading
-            window.dispatchEvent(new Event("tadabbur-transcription-error"));
+            // 2. Reset UI so ChatPage stops loading
+            resetAudioStates();
             alert("Failed to transcribe audio.");
         }
     };
