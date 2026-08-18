@@ -25,7 +25,7 @@ from tools.file_service import process_uploaded_file
 from tools.normalizeName import clean_text
 import shutil
 import tempfile
-from utils.speech_to_text import SpeechToTextEngine
+from utils.speech_to_text import SpeechToTextEngine, TranscriptionError
 
 stt_engine = SpeechToTextEngine()
 
@@ -873,21 +873,42 @@ async def transcribe_audio(file: UploadFile = File(...)):
     Receives an audio file (Blob) from frontend, saves it temporarily,
     and sends it to Fireworks for transcription.
     """
+    temp_path = None
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".webm") as temp_audio:
+        # Preserve the client's container extension; the provider uses it to pick a decoder.
+        suffix = os.path.splitext(file.filename or "")[1].lower()
+        if suffix not in (".webm", ".mp4", ".m4a", ".ogg", ".wav", ".mp3"):
+            suffix = ".webm"
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_audio:
             shutil.copyfileobj(file.file, temp_audio)
             temp_path = temp_audio.name
 
-        text = await stt_engine.transcribe(temp_path)
+        size = os.path.getsize(temp_path)
+        logger.info(f"🎧 Received audio '{file.filename}' ({file.content_type}), {size} bytes")
 
-        os.remove(temp_path)
+        if size == 0:
+            raise TranscriptionError("Received an empty audio file from the client.")
+
+        text = await stt_engine.transcribe(temp_path)
 
         return {
             "status": "success",
             "text": text
         }
 
+    except TranscriptionError as e:
+        # Provider-side failure (bad key, dead endpoint, upstream error).
+        # Surface it as a real HTTP error instead of an empty transcript.
+        logger.error(f"Transcription failed: {e}")
+        raise HTTPException(status_code=502, detail=f"Transcription failed: {e}")
     except Exception as e:
         logger.error(f"Transcription endpoint error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                logger.warning(f"Could not delete temp audio file {temp_path}")
     
